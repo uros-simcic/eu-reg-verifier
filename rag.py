@@ -26,6 +26,7 @@ import numpy as np
 import requests
 from dotenv import load_dotenv
 
+from guardrails import scrub_pii
 from ingest import REQUEST_TIMEOUT, api_call, embed_text, log_rate_limit_headers
 
 ROOT = Path(__file__).resolve().parent
@@ -96,6 +97,14 @@ def retrieve(question, index, meta, api_key, embed_model, k):
     return [dict(meta[i], score=float(s)) for i, s in zip(idxs[0], scores[0]) if i >= 0]
 
 
+def _unique_fields(pairs):
+    """Reject ambiguous votes instead of letting the last duplicate field win."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return fields
+
+
 def judge(question, article_block, api_key, model):
     """Decide whether the retrieved articles contain enough to answer. -> bool.
 
@@ -156,8 +165,9 @@ def judge(question, article_block, api_key, model):
             # abstain, which is the one failure this tool must not hide.
             return None
         try:
-            return bool(json.loads(reply)["sufficient"])
-        except (json.JSONDecodeError, KeyError, TypeError):
+            vote = json.loads(reply, object_pairs_hook=_unique_fields)
+            return vote["sufficient"] is True
+        except (ValueError, KeyError, TypeError, RecursionError):
             # a malformed reply IS a vote, and it counts as insufficient:
             # abstaining is the safe direction for this tool
             return False
@@ -218,6 +228,8 @@ def extract_citations(text, hits, reg_names):
 
 def answer(question, index, meta, cfg, api_key):
     """Run the full loop for one question and return a structured result."""
+    # CLI and demo callers also enter here without the UI's redaction step.
+    question, _ = scrub_pii(question)
     embed_model = cfg["models"]["embedding"]
     gen_model = cfg["models"]["generation"]
     k = cfg["retrieval"]["top_k"]
@@ -260,6 +272,7 @@ if __name__ == "__main__":
 
     index, meta, cfg, api_key = load_resources()
     question = " ".join(sys.argv[1:]) or "Do I have the right to have my personal data erased?"
+    question, _ = scrub_pii(question)
     print(f"Q: {question}\n")
     try:
         result = answer(question, index, meta, cfg, api_key)

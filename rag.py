@@ -181,7 +181,72 @@ def judge(question, article_block, api_key, model):
     return sum(votes) > len(votes) / 2
 
 
-def generate(question, article_block, reg_names, api_key, model):
+def _paragraphs(text):
+    """The index stores numbered paragraphs and lettered points on separate lines."""
+    for para in re.split(r"(?m)^(?=\d+\. )", text.strip()):
+        number, _, body = para.partition(". ")
+        if body:
+            lead, *points = body.splitlines()
+            yield number, lead, points
+
+
+def notice_sections(hits, reg_names):
+    """Group notice duties by scope, preserving each point and its conditions."""
+    notices = {}
+    for hit in hits:
+        if hit["reg"] != "gdpr" or not hit["title"].startswith("Information to be provided where "):
+            continue
+        article = f'{reg_names[hit["reg"]]}, Article {hit["article"]}'
+        timing, exceptions, details, origin = [], [], [], []
+        for number, lead, points in _paragraphs(hit["text"]):
+            ref = f"({article}({number}))"
+            if lead.startswith("Paragraphs ") and "shall not apply" in lead:
+                exceptions.append(f"**Exceptions {ref}**\n\n{lead}")
+                exceptions.extend(f"- {p}" for p in points)
+            elif any("at the latest" in p for p in points):
+                timing.append(f"{ref} Apply the earliest applicable deadline:\n")
+                timing.extend(f"- {p}" for p in points)
+            elif points:
+                when = re.search(r"shall, (at the time when [^,]+),", lead)
+                if when and not timing:
+                    timing.append(f"{when[1].capitalize()}. {ref}")
+                details.append(f"**{ref}**\n")
+                details.extend(f"- {p}" for p in points)
+                for point in points:
+                    if "from which source" in point:
+                        origin.append(f"{point[4:].capitalize().rstrip(';')}. ({article}({number}){point[:3]})")
+        if timing and exceptions:
+            notices[article] = (hit["reg"], hit["title"], timing, details, origin, exceptions)
+    return notices
+
+
+def render_notice(label, focus, notices, hits, reg_names):
+    """Only the choice of evidence comes from the model. Quote the indexed clauses."""
+    reg, title, timing, details, origin, exceptions = notices[label]
+    parts = [f"**{title}**", "\n".join(timing)]
+    if focus not in ("contents", "timing"):
+        raise ValueError("Unknown notice focus")
+    if focus == "contents":
+        parts.append("**Information to provide**\n\n" + "\n".join(details))
+    # A timing question can also ask about origin. Include the source provisions
+    # whenever this route has them, even if the classifier picks timing alone.
+    if origin:
+        if focus == "timing":
+            parts.append("**The controller must tell you**\n\n" + "\n".join(origin))
+        for hit in hits:
+            if hit["reg"] != reg or not hit["title"].startswith("Right of access"):
+                continue
+            for number, _, points in _paragraphs(hit["text"]):
+                for point in points:
+                    if "information as to their source" in point:
+                        ref = f'{reg_names[reg]}, Article {hit["article"]}({number}){point[:3]}'
+                        parts.append(f"**You may also request access** ({ref})"
+                                     f"\n\n{point[4:].capitalize().rstrip(';')}.")
+    parts.append("\n".join(exceptions))
+    return "\n\n".join(parts)
+
+
+def generate(question, article_block, reg_names, api_key, model, hits=()):
     """Answer grounded only in the retrieved articles, with citations."""
     example = next(iter(reg_names.values()))
     system = (
@@ -194,15 +259,51 @@ def generate(question, article_block, reg_names, api_key, model):
         "attribute; do not list articles you did not use. If the articles only "
         "partly cover the question, say what they do and do not cover."
     )
+    notices = notice_sections(hits, reg_names)
+    if notices:
+        system += (
+            "\n\nReturn JSON. Choose 'notice' from the supplied labels ONLY for "
+            "questions about the timing or contents of an initial privacy notice. "
+            "Match the article title to how the controller obtained the data. "
+            "Set 'focus' to 'contents' for a list of notice items or 'timing' "
+            "for deadlines, including questions about the origin of the data. "
+            "For these choices leave 'answer' empty. The app supplies the exact "
+            "provisions. For other questions, specific subtopics and comparisons, "
+            "use null for 'notice', 'other' for 'focus' and put the complete cited "
+            "answer in 'answer'. Keep the deadlines and exceptions of different "
+            "collection routes separate."
+        )
     user = (
         f"Question:\n{question}\n\n"
         f"Articles:\n{article_block}\n\n"
         "Answer using only these articles, with citations."
     )
-    return chat(
-        [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        api_key, model,
-    )
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if not notices:
+        return chat(messages, api_key, model)
+    messages[1]["content"] += "\nNotice label options: " + json.dumps(list(notices))
+    schema = {
+        "type": "object",
+        "properties": {
+            "notice": {"enum": [*notices, None]},
+            "focus": {"enum": ["contents", "timing", "other"]},
+            "answer": {"type": "string"},
+        },
+        "required": ["notice", "focus", "answer"],
+        "additionalProperties": False,
+    }
+    reply = chat(messages, api_key, model, response_format={
+        "type": "json_schema",
+        "json_schema": {"name": "grounded_answer", "schema": schema, "strict": True},
+    })
+    try:
+        data = json.loads(reply, object_pairs_hook=_unique_fields)
+        label, focus, text = data["notice"], data["focus"], data["answer"]
+        if label is None and focus == "other" and isinstance(text, str) and text.strip():
+            return text.strip()
+        return render_notice(label, focus, notices, hits, reg_names)
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise requests.RequestException("Invalid notice response") from exc
 
 
 def extract_citations(text, hits, reg_names):
@@ -247,7 +348,7 @@ def answer(question, index, meta, cfg, api_key):
         abstain = ABSTAIN_TEMPLATE.format(regs=", ".join(reg_names.values()))
         return {"abstained": True, "text": abstain, "retrieved": hits, "citations": []}
 
-    text = generate(question, article_block, reg_names, api_key, gen_model)
+    text = generate(question, article_block, reg_names, api_key, gen_model, hits)
     return {"abstained": False, "text": text, "retrieved": hits,
             "citations": extract_citations(text, hits, reg_names)}
 

@@ -5,8 +5,7 @@ only; every question is answered independently and nothing from earlier turns
 reaches the model. That keeps each answer an auditable unit -- one question,
 one retrieval, one judged, cited (or abstained) answer.
 
-Launches with username/password auth when DEMO_USER and DEMO_PASS are set (as
-secrets on the deployment host); without them it starts open, for local dev.
+Hosted launches require both credentials. Local development defaults to loopback.
 """
 
 import os
@@ -14,9 +13,11 @@ import traceback
 
 import gradio as gr
 import requests
+from starlette.middleware import Middleware
 
 from guardrails import scrub_pii
 from rag import answer, load_resources
+from session_security import SecureSessionCookies
 
 index, meta, cfg, api_key = load_resources()
 REG_NAME = {rid: cfg["regulations"][rid]["display_name"]
@@ -83,11 +84,7 @@ def format_reply(result):
     return "\n\n".join(parts)
 
 
-def respond(q):
-    # strip structured PII (emails, IBANs, card numbers, IPs) before anything
-    # is embedded or sent to Mistral -- see guardrails.py for what this does
-    # and does not catch
-    q, redacted = scrub_pii(q)
+def respond(q, redacted):
     # the notice is prepended on every path: a user whose data was stripped
     # should be told so even when the reply is a refusal or an error
     notice = ""
@@ -115,12 +112,13 @@ def on_submit(question, history):
         # nothing typed; don't add an empty bubble to the thread
         return "", history
     try:
-        reply = respond(q)
+        q, redacted = scrub_pii(q)
+        reply = respond(q, redacted)
     except Exception:
         # last line of defence at the event boundary: the chat should always
         # answer with words, never with a bare error toast
         traceback.print_exc()
-        reply = ERROR_REPLY
+        return "", history + [{"role": "assistant", "content": ERROR_REPLY}]
     history = history + [
         {"role": "user", "content": q},
         {"role": "assistant", "content": reply},
@@ -171,18 +169,20 @@ with gr.Blocks(title="Grounded EU-regulation verifier", theme=THEME, css=CSS) as
     question.submit(on_submit, [question, chatbot], [question, chatbot]).then(
         None, None, None, js=SCROLL_TO_QUESTION)
 
-if __name__ == "__main__":
-    # surfaced in the host's runtime logs: an injected proxy here would explain
-    # slow or hanging outbound calls to the Mistral API
-    for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        if os.environ.get(var):
-            print(f"note: outbound proxy configured by host: {var}={os.environ[var]}")
+def launch_options(env):
+    user, password = env.get("DEMO_USER", ""), env.get("DEMO_PASS", "")
+    hosted = "K_SERVICE" in env or "PORT" in env
+    options = {
+        "server_name": "0.0.0.0" if hosted else "127.0.0.1",
+        "server_port": int(env.get("PORT", 7860)),
+        "app_kwargs": {"middleware": [Middleware(SecureSessionCookies)]},
+    }
+    if user.strip() and password.strip():
+        return {**options, "auth": (user, password)}
+    if hosted or user or password:
+        raise SystemExit("Set both DEMO_USER and DEMO_PASS to start the verifier.")
+    return options
 
-    user, password = os.environ.get("DEMO_USER"), os.environ.get("DEMO_PASS")
-    # bind to the port the host injects ($PORT); fall back to 7860 for local dev
-    launch = {"server_name": "0.0.0.0", "server_port": int(os.environ.get("PORT", 7860))}
-    if user and password:
-        demo.launch(auth=(user, password), **launch)
-    else:
-        print("warning: DEMO_USER/DEMO_PASS not set - launching without auth (local dev only)")
-        demo.launch(**launch)
+
+if __name__ == "__main__":
+    demo.launch(**launch_options(os.environ))

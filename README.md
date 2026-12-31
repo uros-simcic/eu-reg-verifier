@@ -15,7 +15,7 @@ and check it in seconds.
 - **It won't bluff.** When the regulation doesn't address your question, it says so instead of inventing an answer.
 - **Straight from the source.** Responses come only from the regulation text, not from a model's training data.
 - **Transparent by design.** The retrieve → judge → cite pipeline is hand-built and easy to follow end to end.
-- **Your data stays out of it.** Emails, IBANs, card numbers and IP addresses are stripped from your question before anything is sent to the model.
+- **Question privacy.** The server masks common email, IBAN, card, IPv4 and IPv6 patterns before model calls and in the returned question. Names, addresses and unusual formats can still pass through. Use synthetic examples.
 
 ## How it works
 
@@ -49,6 +49,13 @@ pip install -r requirements.txt
 echo "MISTRAL_API_KEY=your_key_here" > .env      # add DEMO_USER / DEMO_PASS to enable login
 python app.py                                    # index is committed; no ingest needed
 ```
+
+Local development binds to loopback. Hosted runs with `PORT` or `K_SERVICE`
+require both login variables and HTTPS at the public endpoint. The app accepts
+only the secure Gradio session cookie. Use the direct link for login, since
+cross-site frames may block the cookie.
+
+Run the offline checks with `python -m unittest discover -s tests`.
 
 Rebuild the index from source: `python ingest.py`.
 

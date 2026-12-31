@@ -87,6 +87,10 @@ class PrivacyTests(unittest.TestCase):
                 self.assertEqual(scrub_pii(f"Check {sample}."),
                                  (f"Check [{label} REDACTED].", [label]))
 
+    def test_long_hex_prefix(self):
+        prefix = "0" * 100_000
+        self.assertEqual(scrub_pii(prefix + " ::1"), (prefix + " [IP REDACTED]", ["IP"]))
+
     def test_boundaries(self):
         self.assertEqual(scrub_pii("IP:2001:db8::1"), ("IP:[IP REDACTED]", ["IP"]))
         self.assertEqual(scrub_pii("::"), ("[IP REDACTED]", ["IP"]))

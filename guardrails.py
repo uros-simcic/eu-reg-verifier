@@ -18,10 +18,12 @@ from ipaddress import IPv6Address
 
 # Validate candidates with the standard library so times and legal references
 # containing colons aren't mistaken for IP addresses. Include IPv4-mapped forms.
-_IPV6 = re.compile(r"(?<!\w)[0-9a-fA-F:]+:[0-9a-fA-F:.]*(?:%[\w.-]+)?")
+# Bound the first group before the colon. Long hex-only inputs must not
+# make the scanner try every possible split of a candidate.
+_IPV6 = re.compile(r"(?<!\w)(?:[0-9a-fA-F]{1,4}:|::)[0-9a-fA-F:.]*(?:%[\w.-]+)?")
 
 _PATTERNS = {
-    "EMAIL": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    "EMAIL": re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     "IBAN": re.compile(
         r"\b[A-Z]{2}[0-9]{2}(?:[A-Z0-9]{11,30}|(?:[\s-]+[A-Z0-9]{4}){2,7}[\s-]+[A-Z0-9]{1,4})\b",
         re.ASCII | re.IGNORECASE,
